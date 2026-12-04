@@ -1,0 +1,191 @@
+name: Terraform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TF_VERSION: "1.9.8"
+  TFLINT_VERSION: "v0.53.0"
+  CONFTEST_VERSION: "0.56.0"
+  # Directories covered by CI. The Azure modules are still work-in-progress and excluded.
+  TF_DIRS: ". Module/terraform-newrelic-account Module/terraform-newrelic-alert-policy"
+  SKIP_DIRS: "Module/terraform-azurerm-vnet,Module/terraform-azurerm-aks,Module/terraform-azurerm-storage,Module/Virtual Machine"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Code quality: formatting, validation, linting
+  # ---------------------------------------------------------------------------
+  code-quality:
+    name: Code quality (${{ matrix.dir }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir:
+          - .
+          - Module/terraform-newrelic-account
+          - Module/terraform-newrelic-alert-policy
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: terraform fmt
+        run: terraform -chdir="${{ matrix.dir }}" fmt -check -diff
+
+      - name: terraform init
+        run: terraform -chdir="${{ matrix.dir }}" init -backend=false -input=false
+
+      - name: terraform validate
+        run: terraform -chdir="${{ matrix.dir }}" validate -no-color
+
+      - uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        run: |
+          tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+          tflint --chdir="${{ matrix.dir }}" --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+
+  # ---------------------------------------------------------------------------
+  # 2. Vulnerability: IaC misconfigurations + leaked secrets (Trivy)
+  # ---------------------------------------------------------------------------
+  vulnerability:
+    name: Vulnerability scan (Trivy)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trivy IaC misconfiguration scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          skip-dirs: ${{ env.SKIP_DIRS }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          format: table
+
+      - name: Trivy secret scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          exit-code: "1"
+          format: table
+
+      - name: Trivy SARIF report
+        if: always()
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          skip-dirs: ${{ env.SKIP_DIRS }}
+          format: sarif
+          output: trivy.sarif
+          exit-code: "0"
+
+      - name: Upload Trivy results to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
+
+  # ---------------------------------------------------------------------------
+  # 3. Code scan: static analysis of Terraform (Checkov) -> GitHub code scanning
+  # ---------------------------------------------------------------------------
+  code-scan:
+    name: Code scan (Checkov)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Checkov
+        run: pip install --quiet checkov
+
+      - name: Run Checkov
+        run: |
+          checkov -d . \
+            --framework terraform \
+            --skip-path Module/terraform-azurerm-vnet \
+            --skip-path Module/terraform-azurerm-aks \
+            --skip-path Module/terraform-azurerm-storage \
+            --skip-path "Module/Virtual Machine" \
+            --output cli --output sarif \
+            --output-file-path console,reports
+
+      - name: Upload Checkov results to code scanning
+        if: always() && hashFiles('reports/results_sarif.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: reports/results_sarif.sarif
+          category: checkov
+
+  # ---------------------------------------------------------------------------
+  # 4. Compliance: organization policies (OPA/Conftest) + module standards
+  # ---------------------------------------------------------------------------
+  compliance:
+    name: Compliance checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Conftest
+        run: |
+          curl -sSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /usr/local/bin conftest
+          conftest --version
+
+      - name: Policy checks (Conftest)
+        run: |
+          files=$(for d in $TF_DIRS; do find "$d" -maxdepth 1 -name '*.tf'; done)
+          echo "$files"
+          conftest test --parser hcl2 --policy policy --all-namespaces $files
+
+      - name: Module structure
+        run: |
+          rc=0
+          for d in $TF_DIRS; do
+            [ "$d" = "." ] && continue
+            for f in main.tf variables.tf outputs.tf versions.tf README.md; do
+              if [ ! -f "$d/$f" ]; then
+                echo "::error file=$d::missing required file $f"; rc=1
+              fi
+            done
+            if grep -q '^provider ' "$d"/*.tf; then
+              echo "::error file=$d::modules must not configure providers"; rc=1
+            fi
+          done
+          exit $rc
+
+      - name: No hardcoded New Relic credentials
+        run: |
+          if grep -rnE '(NRAK-[A-Z0-9]{27}|NRJS-[a-f0-9]{19}|[a-f0-9]{36}NRAL)' --include='*.tf' --include='*.tfvars' .; then
+            echo "::error::Hardcoded New Relic key found"
+            exit 1
+          fi
