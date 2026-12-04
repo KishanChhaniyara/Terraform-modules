@@ -39,9 +39,39 @@ jobs:
   # 0. Verify every pinned third-party tool version exists before anything uses it
   # ---------------------------------------------------------------------------
   verify-tools:
-    name: Verify third-party tools
+    name: Verify tools & resolve scope
     runs-on: ubuntu-latest
+    outputs:
+      dirs: ${{ steps.scope.outputs.dirs }}
+      scan_path: ${{ steps.scope.outputs.scan_path }}
+      module_dirs: ${{ steps.scope.outputs.module_dirs }}
+      env_dirs: ${{ steps.scope.outputs.env_dirs }}
     steps:
+      - name: Resolve scan scope
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          SELECTED_ENV: ${{ inputs.environment }}
+        run: |
+          # A manual run with an environment selected scans only that environment;
+          # push, pull_request and "none" scan everything.
+          if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$SELECTED_ENV" ] && [ "$SELECTED_ENV" != "none" ]; then
+            dir="environments/${SELECTED_ENV}"
+            echo "dirs=[\"${dir}\"]"   >> "$GITHUB_OUTPUT"
+            echo "scan_path=${dir}"     >> "$GITHUB_OUTPUT"
+            echo "module_dirs="         >> "$GITHUB_OUTPUT"
+            echo "env_dirs=${dir}"      >> "$GITHUB_OUTPUT"
+            echo "### Scope: \`${dir}\` only" >> "$GITHUB_STEP_SUMMARY"
+          else
+            dirs=$(printf '%s\n' $MODULE_DIRS $ENV_DIRS | jq -R . | jq -sc .)
+            echo "dirs=${dirs}"               >> "$GITHUB_OUTPUT"
+            echo "scan_path=."                >> "$GITHUB_OUTPUT"
+            echo "module_dirs=${MODULE_DIRS}" >> "$GITHUB_OUTPUT"
+            echo "env_dirs=${ENV_DIRS}"       >> "$GITHUB_OUTPUT"
+            echo "### Scope: full repository" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          cat "$GITHUB_OUTPUT"
+
       - name: Check tool releases exist
         run: |
           rc=0
@@ -65,12 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dir:
-          - modules/newrelic/account
-          - modules/newrelic/alert-policy
-          - environments/dev
-          - environments/staging
-          - environments/prod
+        dir: ${{ fromJSON(needs.verify-tools.outputs.dirs) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -113,7 +138,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: config
-          scan-ref: .
+          scan-ref: ${{ needs.verify-tools.outputs.scan_path }}
           skip-dirs: ${{ env.SKIP_DIRS }}
           severity: CRITICAL,HIGH
           exit-code: "1"
@@ -123,7 +148,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
-          scan-ref: .
+          scan-ref: ${{ needs.verify-tools.outputs.scan_path }}
           scanners: secret
           exit-code: "1"
           format: table
@@ -133,7 +158,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: config
-          scan-ref: .
+          scan-ref: ${{ needs.verify-tools.outputs.scan_path }}
           skip-dirs: ${{ env.SKIP_DIRS }}
           format: sarif
           output: trivy.sarif
@@ -168,7 +193,7 @@ jobs:
 
       - name: Run Checkov
         run: |
-          checkov -d . --quiet \
+          checkov -d "${{ needs.verify-tools.outputs.scan_path }}" --quiet \
             --framework terraform \
             --skip-path modules/azure \
             --output cli --output sarif \
@@ -188,6 +213,9 @@ jobs:
     name: Compliance checks
     needs: verify-tools
     runs-on: ubuntu-latest
+    env:
+      MODULE_DIRS: ${{ needs.verify-tools.outputs.module_dirs }}
+      ENV_DIRS: ${{ needs.verify-tools.outputs.env_dirs }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
