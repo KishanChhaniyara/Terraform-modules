@@ -15,6 +15,10 @@ AI Assisted Development
 
 Credentials are ephemeral input variables: they are read from `TF_VAR_*` env vars and never stored in state or plan files. CI only plans; nothing is applied automatically.
 
+## Running a plan in CI
+Checks run on every push and pull request. `terraform plan` only runs when triggered manually:
+**Actions → Terraform CI → Run workflow**, then pick `dev`, `staging` or `prod` (default `none` skips the plan).
+
 ## Local usage
 ```sh
 cd environments/dev

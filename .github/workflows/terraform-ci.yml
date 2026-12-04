@@ -5,6 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment to run terraform plan against (plan only runs when one is selected)"
+        type: choice
+        required: true
+        default: none
+        options:
+          - none
+          - dev
+          - staging
+          - prod
 
 permissions:
   contents: read
@@ -17,6 +28,7 @@ env:
   TF_VERSION: "1.10.5"
   TFLINT_VERSION: "v0.55.0"
   CONFTEST_VERSION: "0.56.0"
+  CHECKOV_VERSION: "3.4.14"
   # Directories covered by CI. The Azure modules are still work-in-progress and excluded.
   MODULE_DIRS: "modules/newrelic/account modules/newrelic/alert-policy"
   ENV_DIRS: "environments/dev environments/staging environments/prod"
@@ -24,10 +36,31 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # 0. Verify every pinned third-party tool version exists before anything uses it
+  # ---------------------------------------------------------------------------
+  verify-tools:
+    name: Verify third-party tools
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check tool releases exist
+        run: |
+          rc=0
+          check() {
+            code=$(curl -sIL -o /dev/null -w '%{http_code}' "$2")
+            if [ "$code" = "200" ]; then echo "OK      $1"; else echo "::error::$1 not found ($code): $2"; rc=1; fi
+          }
+          check "terraform ${TF_VERSION}"   "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip"
+          check "tflint ${TFLINT_VERSION}"  "https://github.com/terraform-linters/tflint/releases/download/${TFLINT_VERSION}/tflint_linux_amd64.zip"
+          check "conftest ${CONFTEST_VERSION}" "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          check "checkov ${CHECKOV_VERSION}" "https://pypi.org/pypi/checkov/${CHECKOV_VERSION}/json"
+          exit $rc
+
+  # ---------------------------------------------------------------------------
   # 1. Code quality: formatting, validation, linting
   # ---------------------------------------------------------------------------
   code-quality:
     name: Code quality (${{ matrix.dir }})
+    needs: verify-tools
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -39,9 +72,9 @@ jobs:
           - environments/staging
           - environments/prod
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: ${{ env.TF_VERSION }}
 
@@ -54,7 +87,7 @@ jobs:
       - name: terraform validate
         run: terraform -chdir="${{ matrix.dir }}" validate -no-color
 
-      - uses: terraform-linters/setup-tflint@v4
+      - uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4
         with:
           tflint_version: ${{ env.TFLINT_VERSION }}
 
@@ -68,15 +101,16 @@ jobs:
   # ---------------------------------------------------------------------------
   vulnerability:
     name: Vulnerability scan (Trivy)
+    needs: verify-tools
     runs-on: ubuntu-latest
     permissions:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Trivy IaC misconfiguration scan
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: config
           scan-ref: .
@@ -86,7 +120,7 @@ jobs:
           format: table
 
       - name: Trivy secret scan
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -96,7 +130,7 @@ jobs:
 
       - name: Trivy SARIF report
         if: always()
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: config
           scan-ref: .
@@ -107,7 +141,7 @@ jobs:
 
       - name: Upload Trivy results to code scanning
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
           sarif_file: trivy.sarif
           category: trivy
@@ -117,19 +151,20 @@ jobs:
   # ---------------------------------------------------------------------------
   code-scan:
     name: Code scan (Checkov)
+    needs: verify-tools
     runs-on: ubuntu-latest
     permissions:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Install Checkov
-        run: pip install --quiet checkov
+        run: pip install --quiet "checkov==${CHECKOV_VERSION}"
 
       - name: Run Checkov
         run: |
@@ -141,7 +176,7 @@ jobs:
 
       - name: Upload Checkov results to code scanning
         if: always() && hashFiles('reports/results_sarif.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
           sarif_file: reports/results_sarif.sarif
           category: checkov
@@ -151,9 +186,10 @@ jobs:
   # ---------------------------------------------------------------------------
   compliance:
     name: Compliance checks
+    needs: verify-tools
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Conftest
         run: |
@@ -198,41 +234,39 @@ jobs:
           fi
 
   # ---------------------------------------------------------------------------
-  # 5. Plan per environment. Never applies - output is for human review.
+  # 5. Plan for the selected environment (workflow_dispatch input only).
+  #    Never applies - output is for human review.
   #    Secrets are injected as TF_VAR_* env vars into ephemeral variables, so
   #    they never land in state or the plan file.
   # ---------------------------------------------------------------------------
   plan:
-    name: Plan (${{ matrix.environment }})
+    name: Plan (${{ inputs.environment }})
     needs: [code-quality, vulnerability, code-scan, compliance]
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Only runs when triggered manually with an environment selected
+    if: github.event_name == 'workflow_dispatch' && inputs.environment != 'none'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        environment: [dev, staging, prod]
     # GitHub Environment holding NEW_RELIC_API_KEY / NEW_RELIC_ACCOUNT_ID secrets
-    environment: ${{ matrix.environment }}
+    environment: ${{ inputs.environment }}
     permissions:
       contents: read
       id-token: write # OIDC to AWS for the S3 state backend
     defaults:
       run:
-        working-directory: environments/${{ matrix.environment }}
+        working-directory: environments/${{ inputs.environment }}
     env:
       TF_IN_AUTOMATION: "true"
       TF_VAR_newrelic_api_key: ${{ secrets.NEW_RELIC_API_KEY }}
       TF_VAR_newrelic_account_id: ${{ secrets.NEW_RELIC_ACCOUNT_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.TF_STATE_REGION }}
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
@@ -240,7 +274,7 @@ jobs:
       - name: Check secrets are set
         run: |
           if [ -z "$TF_VAR_newrelic_api_key" ] || [ -z "$TF_VAR_newrelic_account_id" ]; then
-            echo "::error::NEW_RELIC_API_KEY / NEW_RELIC_ACCOUNT_ID missing from the '${{ matrix.environment }}' environment secrets"
+            echo "::error::NEW_RELIC_API_KEY / NEW_RELIC_ACCOUNT_ID missing from the '${{ inputs.environment }}' environment secrets"
             exit 1
           fi
 
@@ -256,7 +290,7 @@ jobs:
           set -o pipefail
           terraform plan -input=false -no-color -lock-timeout=5m -out=tfplan | tee plan.txt
           {
-            echo "## Plan: ${{ matrix.environment }}"
+            echo "## Plan: ${{ inputs.environment }}"
             echo '```'
             tail -c 60000 plan.txt
             echo '```'
