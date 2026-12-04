@@ -8,6 +8,7 @@ through a workflow filtered on the policy.
 - `newrelic_nrql_alert_condition` (static, one per map entry)
 - `newrelic_notification_destination` + `newrelic_notification_channel` (email, webhooks)
 - `newrelic_workflow` (created only when at least one notification target is set)
+- `newrelic_entity_tags` (one per condition, when `tags` is set; policies themselves are not taggable)
 
 ## Requirements
 - Terraform >= 1.3, provider `newrelic/newrelic` ~> 3.0
@@ -15,12 +16,12 @@ through a workflow filtered on the policy.
 ## Usage
 ```hcl
 module "nr_account" {
-  source = "./Module/terraform-newrelic-account"
+  source = "../../modules/newrelic/account"
   name   = "payments-prod"
 }
 
 module "payments_alerts" {
-  source = "./Module/terraform-newrelic-alert-policy"
+  source = "../../modules/newrelic/alert-policy"
 
   account_id          = module.nr_account.account_id
   policy_name         = "payments-api"
@@ -54,6 +55,13 @@ module "payments_alerts" {
   webhooks = {
     pagerduty-bridge = { url = "https://hooks.example.com/newrelic" }
   }
+
+  tags = {
+    Environment = "prod"
+    ManagedBy   = "Terraform"
+    Owner       = "platform-team"
+    Project     = "payments"
+  }
 }
 ```
 
@@ -69,6 +77,7 @@ module "payments_alerts" {
 | workflow_enabled | bool | `true` | Enable workflow |
 | notification_triggers | list(string) | `ACTIVATED, ACKNOWLEDGED, CLOSED` | Events that notify |
 | muting_rules_handling | string | `NOTIFY_ALL_ISSUES` | Muting behaviour |
+| tags | map(string) | `{}` | Tags applied to each condition entity via `newrelic_entity_tags` |
 
 ### nrql_conditions defaults
 `enabled = true`, `aggregation_method = "event_flow"`, `aggregation_window = 60`, `aggregation_delay = 120`,

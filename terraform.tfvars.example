@@ -1,9 +1,0 @@
-# Copy to terraform.tfvars and fill in. Prefer exporting the API key instead:
-#   export TF_VAR_newrelic_api_key="NRAK-..."
-newrelic_parent_account_id = 1234567
-newrelic_region            = "US"
-
-account_name      = "payments-prod"
-app_name          = "payments-api"
-alert_emails      = ["oncall@example.com"]
-alert_webhook_url = null

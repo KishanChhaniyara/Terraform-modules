@@ -114,3 +114,9 @@ variable "muting_rules_handling" {
   description = "NOTIFY_ALL_ISSUES, DONT_NOTIFY_FULLY_MUTED_ISSUES or DONT_NOTIFY_FULLY_OR_PARTIALLY_MUTED_ISSUES."
   default     = "NOTIFY_ALL_ISSUES"
 }
+
+variable "tags" {
+  type        = map(string)
+  description = "Tags applied to every NRQL condition entity (e.g. Environment, ManagedBy, Owner, Project)."
+  default     = {}
+}

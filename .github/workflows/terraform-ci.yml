@@ -14,12 +14,13 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TF_VERSION: "1.9.8"
-  TFLINT_VERSION: "v0.53.0"
+  TF_VERSION: "1.10.5"
+  TFLINT_VERSION: "v0.55.0"
   CONFTEST_VERSION: "0.56.0"
   # Directories covered by CI. The Azure modules are still work-in-progress and excluded.
-  TF_DIRS: ". Module/terraform-newrelic-account Module/terraform-newrelic-alert-policy"
-  SKIP_DIRS: "Module/terraform-azurerm-vnet,Module/terraform-azurerm-aks,Module/terraform-azurerm-storage,Module/Virtual Machine"
+  MODULE_DIRS: "modules/newrelic/account modules/newrelic/alert-policy"
+  ENV_DIRS: "environments/dev environments/staging environments/prod"
+  SKIP_DIRS: "modules/azure"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -32,9 +33,11 @@ jobs:
       fail-fast: false
       matrix:
         dir:
-          - .
-          - Module/terraform-newrelic-account
-          - Module/terraform-newrelic-alert-policy
+          - modules/newrelic/account
+          - modules/newrelic/alert-policy
+          - environments/dev
+          - environments/staging
+          - environments/prod
     steps:
       - uses: actions/checkout@v4
 
@@ -130,12 +133,9 @@ jobs:
 
       - name: Run Checkov
         run: |
-          checkov -d . \
+          checkov -d . --quiet \
             --framework terraform \
-            --skip-path Module/terraform-azurerm-vnet \
-            --skip-path Module/terraform-azurerm-aks \
-            --skip-path Module/terraform-azurerm-storage \
-            --skip-path "Module/Virtual Machine" \
+            --skip-path modules/azure \
             --output cli --output sarif \
             --output-file-path console,reports
 
@@ -163,15 +163,14 @@ jobs:
 
       - name: Policy checks (Conftest)
         run: |
-          files=$(for d in $TF_DIRS; do find "$d" -maxdepth 1 -name '*.tf'; done)
+          files=$(for d in $MODULE_DIRS $ENV_DIRS; do find "$d" -maxdepth 1 -name '*.tf'; done)
           echo "$files"
-          conftest test --parser hcl2 --policy policy --all-namespaces $files
+          conftest test --parser hcl2 --policy policies --all-namespaces $files
 
       - name: Module structure
         run: |
           rc=0
-          for d in $TF_DIRS; do
-            [ "$d" = "." ] && continue
+          for d in $MODULE_DIRS; do
             for f in main.tf variables.tf outputs.tf versions.tf README.md; do
               if [ ! -f "$d/$f" ]; then
                 echo "::error file=$d::missing required file $f"; rc=1
@@ -179,6 +178,14 @@ jobs:
             done
             if grep -q '^provider ' "$d"/*.tf; then
               echo "::error file=$d::modules must not configure providers"; rc=1
+            fi
+            if grep -q 'backend "' "$d"/*.tf; then
+              echo "::error file=$d::modules must not configure a backend"; rc=1
+            fi
+          done
+          for d in $ENV_DIRS; do
+            if ! grep -q 'backend "s3"' "$d"/*.tf; then
+              echo "::error file=$d::environment must use the S3 backend"; rc=1
             fi
           done
           exit $rc
@@ -189,3 +196,68 @@ jobs:
             echo "::error::Hardcoded New Relic key found"
             exit 1
           fi
+
+  # ---------------------------------------------------------------------------
+  # 5. Plan per environment. Never applies - output is for human review.
+  #    Secrets are injected as TF_VAR_* env vars into ephemeral variables, so
+  #    they never land in state or the plan file.
+  # ---------------------------------------------------------------------------
+  plan:
+    name: Plan (${{ matrix.environment }})
+    needs: [code-quality, vulnerability, code-scan, compliance]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, staging, prod]
+    # GitHub Environment holding NEW_RELIC_API_KEY / NEW_RELIC_ACCOUNT_ID secrets
+    environment: ${{ matrix.environment }}
+    permissions:
+      contents: read
+      id-token: write # OIDC to AWS for the S3 state backend
+    defaults:
+      run:
+        working-directory: environments/${{ matrix.environment }}
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_newrelic_api_key: ${{ secrets.NEW_RELIC_API_KEY }}
+      TF_VAR_newrelic_account_id: ${{ secrets.NEW_RELIC_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.TF_STATE_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check secrets are set
+        run: |
+          if [ -z "$TF_VAR_newrelic_api_key" ] || [ -z "$TF_VAR_newrelic_account_id" ]; then
+            echo "::error::NEW_RELIC_API_KEY / NEW_RELIC_ACCOUNT_ID missing from the '${{ matrix.environment }}' environment secrets"
+            exit 1
+          fi
+
+      - name: terraform init
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="region=${{ vars.TF_STATE_REGION }}" \
+            -backend-config="dynamodb_table=${{ vars.TF_STATE_LOCK_TABLE }}"
+
+      - name: terraform plan
+        run: |
+          set -o pipefail
+          terraform plan -input=false -no-color -lock-timeout=5m -out=tfplan | tee plan.txt
+          {
+            echo "## Plan: ${{ matrix.environment }}"
+            echo '```'
+            tail -c 60000 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

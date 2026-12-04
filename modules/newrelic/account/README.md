@@ -14,14 +14,16 @@ Creates a New Relic sub-account (or targets an existing one) and provisions its 
 
 ## Usage
 ```hcl
+# Credentials are ephemeral variables set from CI env vars
+# (TF_VAR_newrelic_api_key, TF_VAR_newrelic_account_id); see environments/
 provider "newrelic" {
-  account_id = var.parent_account_id   # or NEW_RELIC_ACCOUNT_ID
-  api_key    = var.newrelic_api_key    # or NEW_RELIC_API_KEY
+  account_id = var.newrelic_account_id
+  api_key    = var.newrelic_api_key
   region     = "US"
 }
 
 module "nr_account" {
-  source = "./Module/terraform-newrelic-account"
+  source = "../../modules/newrelic/account"
 
   name               = "payments-prod"
   region             = "us01"
@@ -35,9 +37,9 @@ module "nr_account" {
 
 # Existing account – keys only
 module "nr_keys" {
-  source              = "./Module/terraform-newrelic-account"
+  source              = "../../modules/newrelic/account"
   create_account      = false
-  existing_account_id = 1234567
+  existing_account_id = var.existing_account_id
   key_name_prefix     = "legacy"
 }
 ```

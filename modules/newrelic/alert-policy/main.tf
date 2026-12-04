@@ -167,3 +167,21 @@ resource "newrelic_workflow" "this" {
     }
   }
 }
+
+# ---------------------------------------------------------------------------
+# Tags: alert policies are not taggable entities, so tags go on the conditions
+# ---------------------------------------------------------------------------
+
+resource "newrelic_entity_tags" "condition" {
+  for_each = { for k, c in newrelic_nrql_alert_condition.this : k => c.entity_guid if length(var.tags) > 0 }
+
+  guid = each.value
+
+  dynamic "tag" {
+    for_each = var.tags
+    content {
+      key    = tag.key
+      values = [tag.value]
+    }
+  }
+}

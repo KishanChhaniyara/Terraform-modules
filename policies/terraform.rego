@@ -52,8 +52,29 @@ deny contains msg if {
 
 deny contains msg if {
 	some t in input.terraform
+	not t.backend
 	not t.required_version
 	msg := "terraform block must set required_version"
+}
+
+# hcl2json may render labeled nested blocks as an object or an array of objects
+backend_names contains name if {
+	some t in input.terraform
+	is_object(t.backend)
+	some name, _ in t.backend
+}
+
+backend_names contains name if {
+	some t in input.terraform
+	is_array(t.backend)
+	some b in t.backend
+	some name, _ in b
+}
+
+deny contains msg if {
+	some name in backend_names
+	name != "s3"
+	msg := sprintf("backend %q is not allowed; use the S3 backend with DynamoDB locking", [name])
 }
 
 deny contains msg if {

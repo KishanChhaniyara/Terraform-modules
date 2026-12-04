@@ -1,18 +1,30 @@
-module "newrelic_account" {
-  source = "./Module/terraform-newrelic-account"
+locals {
+  name_prefix = "${var.project}-${var.environment}"
 
-  name               = var.account_name
+  common_tags = {
+    Environment = var.environment
+    ManagedBy   = "Terraform"
+    Owner       = var.owner
+    Project     = var.project
+  }
+}
+
+module "newrelic_account" {
+  source = "../../modules/newrelic/account"
+
+  name               = local.name_prefix
   region             = var.newrelic_region == "EU" ? "eu01" : "us01"
   create_license_key = true
   create_browser_key = false
 }
 
 module "newrelic_alerts" {
-  source = "./Module/terraform-newrelic-alert-policy"
+  source = "../../modules/newrelic/alert-policy"
 
   account_id          = module.newrelic_account.account_id
-  policy_name         = "${var.app_name}-alerts"
+  policy_name         = "${local.name_prefix}-${var.app_name}"
   incident_preference = "PER_CONDITION"
+  tags                = local.common_tags
 
   nrql_conditions = {
     "${var.app_name} - High error rate" = {
